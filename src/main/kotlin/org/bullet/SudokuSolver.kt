@@ -1,82 +1,57 @@
 package org.bullet
 
-import org.bullet.Action.*
-import org.slf4j.LoggerFactory
-import java.lang.IllegalStateException
+import kotlinx.collections.immutable.PersistentList
+import kotlinx.collections.immutable.persistentListOf
 
 fun main() {
-    val sudokuSolver = SudokuSolver(TriangularSudoku())
-
-    val moves = sudokuSolver.solve()
-
-    moves.sortedBy { it.cell.id }.forEach { println(it) }
-}
-
-fun <T> List<T>.plusMaybe(move: T?) : List<T>? {
-    return if (move == null) {
-        null
-    } else {
-        this.plus(move)
-    }
+    val moves = SudokuSolver(TriangularSudoku()).solve()
+    moves.sortedBy { it.cell.id }.forEach(::println)
 }
 
 class SudokuSolver(private val sudoku: Sudoku) {
-    companion object {
-        private val logger = LoggerFactory.getLogger(SudokuSolver::class.java)
+    fun solve(): List<Move> = when (val result = solveResult()) {
+        is SolveResult.Solved -> result.moves
+        is SolveResult.InvalidPuzzle -> throw IllegalStateException("Invalid sudoku: ${result.reason}")
+        SolveResult.Unsolvable -> throw IllegalStateException("Impossible sudoku. Did you set up the playing field correctly?")
     }
 
-    fun solve(): List<Move> {
-        return generateMoves(sudoku.generateSetup())
-    }
-
-    private tailrec fun generateMoves(moves: List<Move>): List<Move> {
-        return if (isFieldComplete(moves)) {
-            moves
-        } else {
-            generateMoves(moves.plusMaybe(findBestGroup(moves)?.firstAvailableCell(moves)?.findAvailableMove(moves)) ?: backTrack(moves))
+    fun solveResult(): SolveResult {
+        val puzzle = try {
+            Puzzle(sudoku)
+        } catch (invalid: IllegalArgumentException) {
+            return SolveResult.InvalidPuzzle(invalid.message ?: "Invalid puzzle")
         }
+        return search(puzzle, puzzle.initialState, persistentListOf())
     }
 
-    private fun isFieldComplete(moves: List<Move>): Boolean {
-        val fieldComplete: Boolean = sudoku
-            .cellMap
-            .values
-            .count() == moves.count()
+    private tailrec fun search(puzzle: Puzzle, state: SearchState, pending: PersistentList<Choice>): SolveResult {
+        if (state.size == puzzle.cellCount) return SolveResult.Solved(state.movesInOrder())
 
-        logger.debug("Field complete: $fieldComplete")
-        return fieldComplete
+        val cell = puzzle.nextCell(state)
+        val choice = Choice.from(state, cell, puzzle.candidates(cell, state))
+        val attempt = choice ?: pending.lastOrNull() ?: return SolveResult.Unsolvable
+        val earlierChoices = if (choice == null) pending.removingAt(pending.lastIndex) else pending
+        val nextChoices = attempt.retry()?.let(earlierChoices::adding) ?: earlierChoices
+
+        return search(puzzle, attempt.play(), nextChoices)
     }
 
-    private fun findBestGroup(moves: List<Move>): Group? {
-        return sudoku
-            .groupList
-            .map { group -> Pair(group, group.countPopulatedCells(moves)) }
-            .filter{ pair -> pair.second < Group.GROUP_SIZE }
-            .maxByOrNull{ it.second }?.first
-    }
-
-    private fun backTrack(moves: List<Move>): List<Move> {
-        val lastMove = moves.last()
-        return when (lastMove.action) {
-            GUESS -> processGuess(moves)
-            FOLLOWS -> processFollows(moves)
-            GIVEN -> throw IllegalStateException("Impossible sudoku. Did you set up the playing field correctly?")
+    private data class Choice(
+        val before: SearchState,
+        val cell: Cell,
+        val digit: Digit,
+        val remaining: PersistentList<Digit>,
+    ) {
+        fun play(): SearchState {
+            val action = if (remaining.isEmpty()) Action.FOLLOWS else Action.GUESS
+            return before.play(Move(action, cell, digit))
         }
-    }
 
-    private fun processGuess(moves: List<Move>): List<Move> {
-        val lastMove = moves.last()
-        lastMove.addImpossible(lastMove.value)
-        val nextMove = lastMove.cell.findAvailableMove(moves)
-        return if (nextMove == null) {
-            backTrack(moves.dropLast(1))
-        } else {
-            nextMove.impossible.addAll(lastMove.impossible)
-            moves.dropLast(1).plus(nextMove)
+        fun retry(): Choice? = from(before, cell, remaining)
+
+        companion object {
+            fun from(state: SearchState, cell: Cell, digits: PersistentList<Digit>): Choice? =
+                digits.firstOrNull()?.let { Choice(state, cell, it, digits.removingAt(0)) }
         }
-    }
-
-    private fun processFollows(moves: List<Move>): List<Move> {
-        return backTrack(moves.dropLast(1))
     }
 }
